@@ -886,7 +886,7 @@ class DramaCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
+                  _TranslatedText(
                     title,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -1064,7 +1064,10 @@ class _DetailPageState extends State<
 
     return Scaffold(
       appBar: AppBar(
-        title: Text((_drama?['title'] ?? widget.dramaTitle).toString()),
+        title: _TranslatedText(
+          (_drama?['title'] ?? widget.dramaTitle).toString(),
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
@@ -1386,6 +1389,298 @@ class _VideoPlayerWebViewPageState extends State<
   }
 }
 
+class _TitleTranslator {
+  static const String _prefsKey = 'hg_vi_title_cache_v1';
+  static const int _maxBatchSize = 15;
+  static const int _maxSingleThreshold = 50;
+  static const int _maxCacheEntries = 600;
+
+  static final Map<
+    String,
+    String
+  > _cache = <
+    String,
+    String
+  >{};
+  static final Set<
+    String
+  > _pending = <
+    String
+  >{};
+  static final Set<
+    String
+  > _failed = <
+    String
+  >{};
+  static final ValueNotifier<
+    int
+  > revision = ValueNotifier<
+    int
+  >(0);
+
+  static bool _loaded = false;
+  static bool _loadingCache = false;
+  static bool _scheduled = false;
+  static bool _running = false;
+  static final RegExp _cjkRegex = RegExp(r'[\u4e00-\u9fff]');
+
+  static bool _needsTranslation(String text) {
+    final clean = text.trim();
+    return clean.isNotEmpty && _cjkRegex.hasMatch(clean);
+  }
+
+  static String lookup(String raw) {
+    final key = raw.trim();
+    if (key.isEmpty) return raw;
+    return _cache[key] ?? raw;
+  }
+
+  static Future<
+    void
+  > _ensureLoaded() async {
+    if (_loaded || _loadingCache) return;
+    _loadingCache = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(_prefsKey);
+      if (saved != null && saved.isNotEmpty) {
+        final decoded = json.decode(saved);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (k is String && v is String && v.trim().isNotEmpty) {
+              _cache[k] = v;
+            }
+          });
+          revision.value++;
+        }
+      }
+    } catch (e) {
+      debugPrint('Translate cache load error: $e');
+    } finally {
+      _loaded = true;
+      _loadingCache = false;
+    }
+  }
+
+  static Future<
+    void
+  > _saveCache() async {
+    try {
+      while (_cache.length > _maxCacheEntries) {
+        _cache.remove(_cache.keys.first);
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsKey, json.encode(_cache));
+    } catch (e) {
+      debugPrint('Translate cache save error: $e');
+    }
+  }
+
+  static void request(String raw) {
+    final key = raw.trim();
+    if (!_needsTranslation(key)) return;
+    if (_cache.containsKey(key) || _failed.contains(key)) return;
+    _pending.add(key);
+    _scheduleFlush();
+  }
+
+  static void _scheduleFlush() {
+    if (_scheduled || _running) return;
+    _scheduled = true;
+    Future<
+      void
+    >.delayed(const Duration(milliseconds: 250), () {
+      _scheduled = false;
+      _flush();
+    });
+  }
+
+  static Future<
+    void
+  > _flush() async {
+    if (_running) return;
+    _running = true;
+    try {
+      await _ensureLoaded();
+
+      final batch = <
+        String
+      >[];
+      final skipped = <
+        String
+      >[];
+      for (final item in _pending) {
+        if (_cache.containsKey(item) || _failed.contains(item)) {
+          skipped.add(item);
+        } else if (item.length > _maxSingleThreshold) {
+          if (batch.isEmpty) {
+            batch.add(item);
+            break;
+          }
+        } else if (batch.length < _maxBatchSize) {
+          batch.add(item);
+        }
+      }
+      for (final s in skipped) {
+        _pending.remove(s);
+      }
+      for (final b in batch) {
+        _pending.remove(b);
+      }
+
+      if (batch.isNotEmpty) {
+        final ok = await _translateBatch(batch);
+        if (ok) {
+          revision.value++;
+          await _saveCache();
+        }
+      }
+    } finally {
+      _running = false;
+      if (_pending.isNotEmpty) {
+        _scheduleFlush();
+      }
+    }
+  }
+
+  static Future<
+    bool
+  > _translateBatch(List<
+    String
+  > texts) async {
+    if (texts.length == 1) {
+      final rawText = texts.first.trim();
+      final out = await _callGoogle(rawText);
+      if (out != null && out.trim().isNotEmpty) {
+        _cache[texts.first] = out.trim();
+        return true;
+      }
+      _failed.add(texts.first);
+      return false;
+    }
+
+    final sanitized = texts
+        .map((t) => t.replaceAll(RegExp(r'[\r\n]+'), ' ').trim())
+        .toList();
+    final joined = sanitized.join('\n');
+    final translated = await _callGoogle(joined);
+    if (translated == null) {
+      for (final t in texts) {
+        _failed.add(t);
+      }
+      return false;
+    }
+
+    final lines = translated.split('\n');
+    if (lines.length == texts.length) {
+      bool changed = false;
+      for (int i = 0; i < texts.length; i++) {
+        final out = lines[i].trim();
+        if (out.isNotEmpty) {
+          _cache[texts[i]] = out;
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    bool changed = false;
+    for (int i = 0; i < texts.length; i++) {
+      final single = await _callGoogle(sanitized[i]);
+      if (single != null && single.trim().isNotEmpty) {
+        _cache[texts[i]] = single.trim();
+        changed = true;
+      } else {
+        _failed.add(texts[i]);
+      }
+      await Future<
+        void
+      >.delayed(const Duration(milliseconds: 150));
+    }
+    return changed;
+  }
+
+  static Future<
+    String?
+  > _callGoogle(String text) async {
+    try {
+      final uri = Uri.https('translate.googleapis.com', '/translate_a/single', <
+        String,
+        String
+      >{
+        'client': 'gtx',
+        'sl': 'zh-CN',
+        'tl': 'vi',
+        'dt': 't',
+      });
+      final resp = await http
+          .post(
+            uri,
+            body: <
+              String,
+              String
+            >{
+              'q': text,
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) {
+        debugPrint('Translate HTTP ${resp.statusCode}');
+        return null;
+      }
+      final decoded = json.decode(utf8.decode(resp.bodyBytes));
+      if (decoded is List && decoded.isNotEmpty && decoded.first is List) {
+        final segments = decoded.first as List;
+        final buffer = StringBuffer();
+        for (final seg in segments) {
+          if (seg is List && seg.isNotEmpty && seg.first is String) {
+            buffer.write(seg.first as String);
+          }
+        }
+        final result = buffer.toString();
+        return result.isEmpty ? null : result;
+      }
+    } catch (e) {
+      debugPrint('Translate error: $e');
+    }
+    return null;
+  }
+}
+
+class _TranslatedText extends StatelessWidget {
+  final String text;
+  final int? maxLines;
+  final TextOverflow? overflow;
+  final TextStyle? style;
+  final String suffix;
+
+  const _TranslatedText(
+    this.text, {
+    this.maxLines,
+    this.overflow,
+    this.style,
+    this.suffix = '',
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    _TitleTranslator.request(text);
+    return ValueListenableBuilder<
+      int
+    >(
+      valueListenable: _TitleTranslator.revision,
+      builder: (_, __, ___) {
+        final display = _TitleTranslator.lookup(text) + suffix;
+        return Text(
+          display,
+          maxLines: maxLines,
+          overflow: overflow,
+          style: style,
+        );
+      },
+    );
+  }
+}
 class HistoryPage extends StatelessWidget {
   const HistoryPage({super.key});
 
