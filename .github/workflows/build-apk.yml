@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK (Chuan)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -35,3 +35,4 @@ jobs:
         with:
           name: huangguo-android-apk
           path: build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
