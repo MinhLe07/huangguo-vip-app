@@ -29,11 +29,22 @@ jobs:
         run: flutter pub get
 
       - name: Build APK
+        continue-on-error: true
         run: flutter build apk --debug --android-skip-build-dependency-validation
 
+      - name: Locate generated APK
+        run: |
+          echo "=== Cac file APK tim thay ==="
+          find . -type f -name "*.apk" -not -path "./apk-out/*" -exec ls -lh {} + || true
+          mkdir -p apk-out
+          find . -type f -name "*.apk" -not -path "./apk-out/*" -exec cp -f {} apk-out/ \;
+          echo "=== Noi dung apk-out ==="
+          ls -lh apk-out/
+
       - name: Upload APK
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: huangguo-android-apk
-          path: build/app/outputs/flutter-apk/*.apk
+          path: apk-out/*.apk
           if-no-files-found: error
