@@ -18,6 +18,12 @@ jobs:
         with:
           channel: stable
 
+      - name: Install Android NDK 26.3.11579264
+        run: |
+          rm -rf "$ANDROID_HOME/ndk/26.3.11579264"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264"
+
       - name: Get packages
         run: flutter pub get
 
