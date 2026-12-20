@@ -82,7 +82,12 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  final List> _dramas = [];
+  final List<
+    Map<
+      String,
+      dynamic
+    >
+  > _dramas = [];
   final Set<String> _dramaIds = {};
   bool _loading = true;
   bool _loadingMore = false;
