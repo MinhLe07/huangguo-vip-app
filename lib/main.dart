@@ -1106,7 +1106,7 @@ class _DetailPageState extends State<
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            _TranslatedText(
                               _drama!['title'].toString(),
                               style: const TextStyle(
                                 fontSize: 20,
@@ -1147,13 +1147,14 @@ class _DetailPageState extends State<
                                   .toList(),
                             ),
                             const SizedBox(height: 12),
-                            Text(
+                            _TranslatedText(
                               _drama!['desc'].toString(),
                               style: const TextStyle(
                                 fontSize: 13,
                                 color: Colors.grey,
                               ),
                             ),
+                             
                             const SizedBox(height: 24),
                             const Text(
                               '剧集列表',
@@ -1326,8 +1327,9 @@ class _VideoPlayerWebViewPageState extends State<
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          '${widget.dramaTitle} · 第${widget.episode}集',
+        title: _TranslatedText(
+          widget.dramaTitle,
+          suffix: ' · 第${widget.episode}集',
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
