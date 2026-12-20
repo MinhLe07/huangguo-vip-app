@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 const String _apiBase = 'https://huangguoai.com';
 const List<
@@ -1135,20 +1137,203 @@ class _DetailPageState extends State<
   }
 
   void _playEpisode(int ep) {
-    // TODO: 接入 POST /api/videos/{id}/episodes/{ep}/playback（需独立 hello + call 握手）获取 m3u8 播放，或使用 WebView
-    showDialog<
-      void
-    >(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('提示'),
-        content: const Text(
-          '播放功能需在 WebView 中实现，当前版本暂不支持（原 APP 也是 H5 页面）',
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => VideoPlayerWebViewPage(
+          dramaId: widget.dramaId,
+          dramaTitle: (_drama?['title'] ?? widget.dramaTitle).toString(),
+          episode: ep,
+        ),
+      ),
+    );
+  }
+}
+
+class VideoPlayerWebViewPage extends StatefulWidget {
+  final String dramaId;
+  final String dramaTitle;
+  final int episode;
+
+  const VideoPlayerWebViewPage({
+    super.key,
+    required this.dramaId,
+    required this.dramaTitle,
+    required this.episode,
+  });
+
+  @override
+  State<
+    VideoPlayerWebViewPage
+  > createState() => _VideoPlayerWebViewPageState();
+}
+
+class _VideoPlayerWebViewPageState extends State<
+  VideoPlayerWebViewPage
+> {
+  late final WebViewController _controller;
+  int _progress = 0;
+  String? _errorMsg;
+  bool _fullscreenShown = false;
+
+  String get _episodeUrl =>
+      '$_apiBase/video/${widget.dramaId}/ep-${widget.episode}/';
+
+  String get _seriesUrl => '$_apiBase/video/${widget.dramaId}/';
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0xFF000000))
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (int progress) {
+            if (!mounted) return;
+            setState(() => _progress = progress);
+          },
+          onPageStarted: (_) {
+            if (!mounted) return;
+            setState(() {
+              _errorMsg = null;
+              _progress = 0;
+            });
+          },
+          onPageFinished: (_) {
+            if (!mounted) return;
+            setState(() => _progress = 100);
+          },
+          onWebResourceError: (WebResourceError error) {
+            if (!mounted) return;
+            if (error.isForMainFrame == true) {
+              setState(() => _errorMsg = error.description);
+            }
+          },
+          onNavigationRequest: (NavigationRequest request) {
+            final scheme = Uri.tryParse(request.url)?.scheme.toLowerCase();
+            if (scheme == 'http' ||
+                scheme == 'https' ||
+                scheme == 'about' ||
+                scheme == 'data' ||
+                scheme == 'blob') {
+              return NavigationDecision.navigate;
+            }
+            return NavigationDecision.prevent;
+          },
+        ),
+      )
+      ..loadRequest(Uri.parse(_episodeUrl));
+
+    final platform = _controller.platform;
+    if (platform is AndroidWebViewController) {
+      platform.setMediaPlaybackRequiresUserGesture(false);
+      platform.setCustomWidgetCallbacks(
+        onShowCustomWidget: (customView, callback) {
+          _fullscreenShown = true;
+          Navigator.of(context)
+              .push(
+                MaterialPageRoute<
+                  void
+                >(
+                  fullscreenDialog: true,
+                  builder: (ctx) => Scaffold(
+                    backgroundColor: Colors.black,
+                    body: SafeArea(child: customView),
+                  ),
+                ),
+              )
+              .whenComplete(() {
+                _fullscreenShown = false;
+              });
+        },
+        onHideCustomWidget: () {
+          if (_fullscreenShown &&
+              mounted &&
+              Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+        },
+      );
+    }
+  }
+
+  void _openUrl(String url) {
+    setState(() {
+      _errorMsg = null;
+      _progress = 0;
+    });
+    _controller.loadRequest(Uri.parse(url));
+  }
+
+  void _reload() {
+    setState(() {
+      _errorMsg = null;
+      _progress = 0;
+    });
+    _controller.reload();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          '${widget.dramaTitle} · 第${widget.episode}集',
+          overflow: TextOverflow.ellipsis,
         ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('好'),
+          IconButton(
+            icon: const Icon(Icons.list),
+            tooltip: 'Trang phim',
+            onPressed: () => _openUrl(_seriesUrl),
+          ),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Tải lại',
+            onPressed: _reload,
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          if (_progress < 100)
+            LinearProgressIndicator(
+              value: _progress > 0 ? _progress / 100.0 : null,
+            ),
+          Expanded(
+            child: _errorMsg != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Không tải được trang phát: $_errorMsg',
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              ElevatedButton(
+                                onPressed: _reload,
+                                child: const Text('Thử lại'),
+                              ),
+                              OutlinedButton(
+                                onPressed: () => _openUrl(_seriesUrl),
+                                child: const Text('Mở trang phim'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : WebViewWidget(controller: _controller),
           ),
         ],
       ),
