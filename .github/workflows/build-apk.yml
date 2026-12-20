@@ -28,8 +28,8 @@ jobs:
       - name: Get packages
         run: |
           flutter pub add "pointycastle:>=3.9.1 <5.0.0"
-          flutter pub getrun: |
-          flutter pub add "pointycastle:>=3.9.1 <5.0.0"
+          flutter pub add webview_flutter
+          flutter pub add webview_flutter_android
           flutter pub get
 
       - name: Build APK
