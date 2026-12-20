@@ -1,42 +1,100 @@
 // 修复 main.dart 的问题:
 // 1. 详情 API 改成 /api/videos/{id} (JSON), 不再解析 HTML
-// 2. 列表分页: 自动拉满所有页 (pagination 共 148 页, 每页 20 条), 去掉手动加载更多
-// 3. 封面 URL 去掉 auth_key 防失效
-import 'dart:async';
+// 2. 列表分页: 读取 pagination.pages, 可切换自动拉满所有页
+// 3. 封面 URL 先按 _cleanCoverUrl 去掉 auth_key 防失效，失败时自动回退原始 URL
+// 4. 注意: 若 CDN 图片采用 AES-128-CBC 加密，仅靠 Image.network 无法解码显示
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:video_player/video_player.dart';
+
+const String _apiBase = 'https://huangguoai.com';
+
+/// false: 滚动分页加载（启动快、避免一次发出 148 个请求）
+/// true: 按作者注释在后台自动拉满全部页码
+const bool _autoFetchAllPages = false;
+
+const Map<String, String> _requestHeaders = {
+  'Accept': 'application/json',
+  'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
+  'Referer': '$_apiBase/',
+};
+
+const Map<String, String> _imageHeaders = {
+  'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
+  'Referer': '$_apiBase/',
+};
+
+String _normalizeCoverUrl(String url) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) return '';
+  if (trimmed.startsWith('//')) return 'https:$trimmed';
+  if (trimmed.startsWith('/')) return '$_apiBase$trimmed';
+  return trimmed;
+}
+
+/// 去掉 CDN auth_key, 防止图片 24h 后失效 403
+String _cleanCoverUrl(String url) {
+  final normalized = _normalizeCoverUrl(url);
+  if (normalized.isEmpty) return '';
+  final idx = normalized.indexOf('?');
+  return idx > 0 ? normalized.substring(0, idx) : normalized;
+}
+
+int _parseInt(dynamic value, {int fallback = 0}) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  return int.tryParse(value?.toString() ?? '') ?? fallback;
+}
+
+double _parseDouble(dynamic value, {double fallback = 0.0}) {
+  if (value is double) return value;
+  if (value is num) return value.toDouble();
+  return double.tryParse(value?.toString() ?? '') ?? fallback;
+}
 
 void main() => runApp(const HuangguoVIPApp());
 
 class HuangguoVIPApp extends StatelessWidget {
   const HuangguoVIPApp({super.key});
+
   @override
   Widget build(BuildContext context) => MaterialApp(
-      title: '黄果短剧 VIP版',
-      theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: Colors.amber),
-          useMaterial3: true, brightness: Brightness.dark),
-      home: const HomePage());
+        title: '黄果短剧 VIP版',
+        theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: Colors.amber,
+            brightness: Brightness.dark,
+          ),
+          useMaterial3: true,
+        ),
+        home: const HomePage(),
+      );
 }
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
+
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
-  final List<Map<String, dynamic>> _dramas = [];
+  final List> _dramas = [];
+  final Set<String> _dramaIds = {};
   bool _loading = true;
   bool _loadingMore = false;
+  bool _hasMore = true;
   int _currentPage = 1;
+  int _loadedPages = 0;
+  int? _totalPages;
+  int _loadGeneration = 0;
   String _filterStatus = 'all'; // all/finished/unfinished
   String _filterSort = 'hot'; // hot/new
   bool _isVIP = true;
-  final String _apiBase = 'https://huangguoai.com';
+  String? _errorMsg;
 
   @override
   void initState() {
@@ -45,216 +103,586 @@ class _HomePageState extends State<HomePage> {
     _loadDramas(reset: true);
   }
 
+  @override
+  void dispose() {
+    _loadGeneration++;
+    super.dispose();
+  }
+
   Future<void> _loadVIPStatus() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() => _isVIP = prefs.getBool('isVIP') ?? true);
+  }
+
+  int? _extractTotalPages(dynamic pagination) {
+    if (pagination is num) {
+      final v = pagination.toInt();
+      return v > 0 ? v : null;
+    }
+    if (pagination is Map) {
+      final rawPages = pagination['pages'] ??
+          pagination['total_pages'] ??
+          pagination['last_page'] ??
+          pagination['totalPages'];
+      if (rawPages != null) {
+        final v = _parseInt(rawPages, fallback: 0);
+        if (v > 0) return v;
+      }
+      final total = _parseInt(pagination['total'], fallback: 0);
+      final perPage = _parseInt(
+        pagination['size'] ??
+            pagination['per_page'] ??
+            pagination['page_size'] ??
+            pagination['limit'],
+        fallback: 0,
+      );
+      if (total > 0 && perPage > 0) {
+        return (total / perPage).ceil();
+      }
+    }
+    return null;
   }
 
   Future<void> _loadDramas({bool reset = false}) async {
     if (reset) {
+      _loadGeneration++;
+      final gen = _loadGeneration;
       setState(() {
         _dramas.clear();
+        _dramaIds.clear();
         _currentPage = 1;
+        _loadedPages = 0;
+        _totalPages = null;
+        _hasMore = true;
         _loading = true;
+        _loadingMore = false;
+        _errorMsg = null;
       });
-    } else {
-      setState(() => _loadingMore = true);
+      final ok = await _fetchPage(page: 1, gen: gen);
+      if (ok && _autoFetchAllPages && mounted && gen == _loadGeneration && _hasMore) {
+        _autoFetchRemaining(gen);
+      }
+      return;
     }
+
+    if (_loading || _loadingMore || !_hasMore) return;
+    await _fetchPage(page: _currentPage, gen: _loadGeneration);
+  }
+
+  Future<void> _autoFetchRemaining(int gen) async {
+    while (mounted && gen == _loadGeneration && _hasMore) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted || gen != _loadGeneration || !_hasMore) break;
+      final ok = await _fetchPage(page: _currentPage, gen: gen);
+      if (!ok) break;
+    }
+  }
+
+  Future<bool> _fetchPage({required int page, required int gen}) async {
+    if (page > 1 && _loadingMore) return false;
+    if (page > 1 && mounted && gen == _loadGeneration) {
+      setState(() {
+        _loadingMore = true;
+        _errorMsg = null;
+      });
+    }
+
     try {
       final params = <String, String>{
-        'page': _currentPage.toString(),
+        'page': page.toString(),
         'sort': _filterSort,
         if (_filterStatus == 'finished') 'is_finished': '1',
         if (_filterStatus == 'unfinished') 'is_finished': '0',
       };
-      final uri = Uri.parse('$_apiBase/api/videos').replace(queryParameters: params);
+      final uri =
+          Uri.parse('$_apiBase/api/videos').replace(queryParameters: params);
       final response = await http
-          .get(uri, headers: {'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15'})
+          .get(uri, headers: _requestHeaders)
           .timeout(const Duration(seconds: 15));
+
+      if (!mounted || gen != _loadGeneration) return false;
+
       if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
-        if (data['status'] == 1 && data['data'] != null) {
-          final items = (data['data']['items'] as List<dynamic>?) ?? [];
-          final pages = (data['data']['pagination'] as Map<String, dynamic>?)?.toInt() ?? 1;
+        final decoded = json.decode(response.body);
+        if (decoded is Map<String, dynamic> &&
+            decoded['status'] == 1 &&
+            decoded['data'] is Map<String, dynamic>) {
+          final dataMap = decoded['data'] as Map<String, dynamic>;
+          final items = (dataMap['items'] as List<dynamic>?) ?? [];
+          final parsedPages = _extractTotalPages(dataMap['pagination']);
+
           setState(() {
             for (final item in items) {
-              if (!_dramas.any((d) => d['id'] == item['id'])) {
-                _dramas.add({
-                  'id': item['id'],
-                  'title': item['title'] ?? '',
-                  'cover': _cleanCoverUrl(item['cover'] ?? ''),
-                  'score': (item['score'] ?? 0).toDouble(),
-                  'episodes': item['episode_count'] ?? 1,
-                  'isFinished': item['is_finished'] == true || item['is_finished'] == 1,
-                  'tags': (item['tags'] as List<dynamic>?) ?? [],
-                  'desc': item['description'] ?? '',
-                });
-              }
+              if (item is! Map) continue;
+              final idStr = (item['id'] ?? '').toString();
+              if (idStr.isEmpty || _dramaIds.contains(idStr)) continue;
+              _dramaIds.add(idStr);
+              _dramas.add({
+                'id': idStr,
+                'title': (item['title'] ?? '').toString(),
+                'cover': (item['cover'] ?? '').toString(),
+                'score': _parseDouble(item['score']),
+                'episodes': _parseInt(item['episode_count'], fallback: 1),
+                'isFinished':
+                    item['is_finished'] == true || item['is_finished'] == 1,
+                'tags': (item['tags'] as List<dynamic>?) ?? [],
+                'desc': (item['description'] ?? '').toString(),
+              });
             }
-            _currentPage++;
+            if (parsedPages != null) _totalPages = parsedPages;
+            _loadedPages = page;
+            _currentPage = page + 1;
+            _hasMore = items.isNotEmpty &&
+                (_totalPages == null || _currentPage <= _totalPages!);
             _loading = false;
             _loadingMore = false;
           });
+          return true;
         }
+        setState(() {
+          _errorMsg = '数据格式异常';
+          _loading = false;
+          _loadingMore = false;
+        });
+        return false;
       }
-    } catch (e) {
-      print('API error: $e');
+
       setState(() {
+        _errorMsg = 'HTTP ${response.statusCode}';
         _loading = false;
         _loadingMore = false;
       });
+      return false;
+    } catch (e) {
+      debugPrint('API error: $e');
+      if (!mounted || gen != _loadGeneration) return false;
+      setState(() {
+        _errorMsg = '$e';
+        _loading = false;
+        _loadingMore = false;
+      });
+      return false;
     }
   }
 
-  /// 去掉 CDN auth_key, 防止图片 24h 后失效 403
-  String _cleanCoverUrl(String url) {
-    if (url.isEmpty) return '';
-    final idx = url.indexOf('?');
-    return idx > 0 ? url.substring(0, idx) : url;
-  }
-
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) {
+    return Scaffold(
       appBar: AppBar(
-        title: Row(children: [
-          const Text('黄果短剧'),
-          if (_isVIP)
-            Container(
+        title: Row(
+          children: [
+            const Text('黄果短剧'),
+            if (_isVIP)
+              Container(
                 margin: const EdgeInsets.only(left: 8),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(color: Colors.amber, borderRadius: BorderRadius.circular(4)),
-                child: const Text('VIP', style: TextStyle(color: Colors.black, fontSize: 12, fontWeight: FontWeight.bold))),
-        ]),
+                decoration: BoxDecoration(
+                  color: Colors.amber,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Text(
+                  'VIP',
+                  style: TextStyle(
+                    color: Colors.black,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            if (_autoFetchAllPages && _totalPages != null && _loadedPages > 0)
+              Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Text(
+                  '$_loadedPages/$_totalPages',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ),
+          ],
+        ),
         actions: [
-          IconButton(icon: const Icon(Icons.filter_list), onPressed: _showFilterDialog),
           IconButton(
-              icon: const Icon(Icons.history),
-              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (context) => const HistoryPage()))),
+            icon: const Icon(Icons.filter_list),
+            onPressed: _showFilterDialog,
+          ),
+          IconButton(
+            icon: const Icon(Icons.history),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const HistoryPage()),
+            ),
+          ),
         ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _dramas.isEmpty
-              ? const Center(child: Text('没有数据'))
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _errorMsg == null ? '没有数据' : '加载失败: $_errorMsg',
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 12),
+                        ElevatedButton(
+                          onPressed: () => _loadDramas(reset: true),
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               : NotificationListener<ScrollNotification>(
                   onNotification: (notif) {
-                    if (notif is ScrollEndNotification) {
-                      final pix = notif.metrics.maxScrollExtent - notif.metrics.offset;
+                    if (!_autoFetchAllPages && notif is ScrollEndNotification) {
+                      final pix =
+                          notif.metrics.maxScrollExtent - notif.metrics.pixels;
                       if (pix < 400) _loadDramas();
                     }
                     return false;
                   },
                   child: GridView.builder(
-                      padding: const EdgeInsets.all(8),
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, childAspectRatio: 3 / 4, crossAxisSpacing: 8, mainAxisSpacing: 8),
-                      itemCount: _dramas.length + (_loadingMore ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (index == _dramas.length) {
-                          return const Center(child: CircularProgressIndicator(strokeWidth: 2));
-                        }
-                        final drama = _dramas[index];
-                        return DramaCard(
-                            drama: drama,
-                            onTap: () => Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                    builder: (context) => DetailPage(dramaId: drama['id'], dramaTitle: drama['title']))));
-                      })),
+                    padding: const EdgeInsets.all(8),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      childAspectRatio: 3 / 4,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                    ),
+                    itemCount: _dramas.length + (_loadingMore ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (index == _dramas.length) {
+                        return const Center(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        );
+                      }
+                      final drama = _dramas[index];
+                      return DramaCard(
+                        drama: drama,
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => DetailPage(
+                              dramaId: drama['id'].toString(),
+                              dramaTitle: drama['title'].toString(),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
     );
   }
 
   void _showFilterDialog() {
-    showDialog(
+    String tempSort = _filterSort;
+    String tempStatus = _filterStatus;
+
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('筛选条件'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('排序'),
-            Row(
-              children: ['hot', 'new']
-                  .map((s) => Expanded(
-                        child: ListTile(
-                          title: Text(s == 'hot' ? '最热' : '最新'),
-                          leading: Radio<String>(
-                            value: s,
-                            groupValue: _filterSort,
-                            onChanged: (v) {
-                              showDialog<String>(
-                                context: ctx,
-                                builder: (_) => const SizedBox(),
-                              );
-                            },
-                          ),
-                        ),
-                      ))
-                  .toList(),
-            ),
-            const SizedBox(height: 8),
-            const Text('状态'),
-            Row(
-              children: ['all', 'finished', 'unfinished']
-                  .map((s) => Expanded(
-                        child: ListTile(
-                          title: Text(s == 'all'
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('筛选条件'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('排序'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: ['hot', 'new']
+                    .map(
+                      (s) => ChoiceChip(
+                        label: Text(s == 'hot' ? '最热' : '最新'),
+                        selected: tempSort == s,
+                        onSelected: (_) => setDialogState(() => tempSort = s),
+                      ),
+                    )
+                    .toList(),
+              ),
+              const SizedBox(height: 16),
+              const Text('状态'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: ['all', 'finished', 'unfinished']
+                    .map(
+                      (s) => ChoiceChip(
+                        label: Text(
+                          s == 'all'
                               ? '全部'
                               : s == 'finished'
                                   ? '已完结'
-                                  : '连载中'),
-                          leading: Radio<String>(
-                            value: s,
-                            groupValue: _filterStatus,
-                            onChanged: (v) {
-                              _onFilterChange();
-                            },
-                          ),
+                                  : '连载中',
                         ),
-                      ))
-                  .toList(),
+                        selected: tempStatus == s,
+                        onSelected: (_) =>
+                            setDialogState(() => tempStatus = s),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _onFilterChange(tempSort, tempStatus);
+              },
+              child: const Text('确定'),
             ),
           ],
-          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')), TextButton(onPressed: _onFilterChange, child: const Text('确定'))],
-        ));
+        ),
+      ),
+    );
   }
 
-  void _onFilterChange() {
-    Navigator.pop(context);
+  void _onFilterChange(String sort, String status) {
+    setState(() {
+      _filterSort = sort;
+      _filterStatus = status;
+    });
     _loadDramas(reset: true);
+  }
+}
+
+class _DramaCoverImage extends StatefulWidget {
+  final String rawUrl;
+  final double? height;
+  final double iconSize;
+
+  const _DramaCoverImage({
+    super.key,
+    required this.rawUrl,
+    this.height,
+    this.iconSize = 24,
+  });
+
+  @override
+  State<_DramaCoverImage> createState() => _DramaCoverImageState();
+}
+
+class _DramaCoverImageState extends State<_DramaCoverImage> {
+  late String _normalizedRaw;
+  late String _cleanedUrl;
+  bool _useRawFallback = false;
+  bool _fallbackScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncUrls();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DramaCoverImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rawUrl != widget.rawUrl) {
+      _syncUrls();
+    }
+  }
+
+  void _syncUrls() {
+    _normalizedRaw = _normalizeCoverUrl(widget.rawUrl);
+    _cleanedUrl = _cleanCoverUrl(widget.rawUrl);
+    _useRawFallback = false;
+    _fallbackScheduled = false;
+  }
+
+  String _formatErrorLabel(Object error) {
+    if (error is NetworkImageLoadException) {
+      return 'HTTP ${error.statusCode}';
+    }
+    final msg = error.toString().toLowerCase();
+    if (msg.contains('invalid image') || msg.contains('codec')) {
+      return '无法解码(可能已加密)';
+    }
+    return '加载失败';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_cleanedUrl.isEmpty) {
+      return Container(
+        height: widget.height,
+        width: double.infinity,
+        color: Colors.grey[800],
+        child: Center(child: Icon(Icons.movie, size: widget.iconSize)),
+      );
+    }
+
+    final activeUrl = _useRawFallback ? _normalizedRaw : _cleanedUrl;
+
+    return Image.network(
+      activeUrl,
+      height: widget.height,
+      width: double.infinity,
+      headers: _imageHeaders,
+      fit: BoxFit.cover,
+      errorBuilder: (_, error, __) {
+        if (!_useRawFallback && _normalizedRaw != _cleanedUrl) {
+          if (!_fallbackScheduled) {
+            _fallbackScheduled = true;
+            final expectedRaw = _normalizedRaw;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted ||
+                  _useRawFallback ||
+                  _normalizedRaw != expectedRaw) {
+                return;
+              }
+              setState(() => _useRawFallback = true);
+            });
+          }
+          return Container(
+            height: widget.height,
+            width: double.infinity,
+            color: Colors.grey[850],
+            child: const Center(
+              child: SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          );
+        }
+
+        debugPrint('Cover failed ($activeUrl): $error');
+        final label = _formatErrorLabel(error);
+        return Container(
+          height: widget.height,
+          width: double.infinity,
+          color: Colors.grey[800],
+          padding: const EdgeInsets.all(4),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.image_not_supported, size: widget.iconSize),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 9, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 }
 
 class DramaCard extends StatelessWidget {
   final Map<String, dynamic> drama;
   final VoidCallback onTap;
+
   const DramaCard({super.key, required this.drama, required this.onTap});
+
   @override
-  Widget build(BuildContext context) => GestureDetector(
+  Widget build(BuildContext context) {
+    final cover = (drama['cover'] ?? '').toString();
+    final title = (drama['title'] ?? '').toString();
+    final score = _parseDouble(drama['score']);
+    final episodes = _parseInt(drama['episodes'], fallback: 1);
+    final isFinished = drama['isFinished'] == true;
+
+    return GestureDetector(
       onTap: onTap,
       child: Card(
-          clipBehavior: Clip.antiAlias,
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
             Expanded(
-              child: drama['cover'].isEmpty
-                  ? Container(color: Colors.grey[800], child: const Center(child: Icon(Icons.movie, size: 32)))
-                  : Image.network(drama['cover'], fit: BoxFit.cover, errorBuilder: (_, __, ___) => Container(color: Colors.grey[800], child: const Center(child: Icon(Icons.image_not_supported)))),
+              child: _DramaCoverImage(
+                key: ValueKey(cover),
+                rawUrl: cover,
+                iconSize: 22,
+              ),
             ),
-            Padding(padding: const EdgeInsets.all(6), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(drama['title'], maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              Row(children: [
-                Container(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2), decoration: BoxDecoration(color: Colors.amber, borderRadius: BorderRadius.circular(4)), child: Text(drama['score'].toStringAsFixed(1), style: const TextStyle(fontSize: 10, color: Colors.black))),
-                const SizedBox(width: 4),
-                Text(drama['isFinished'] ? '全${drama['episodes']}集' : '更新至${drama['episodes']}集', style: const TextStyle(fontSize: 10, color: Colors.grey)),
-              ]),
-            ])),
-          ])));
+            Padding(
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.amber,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          score.toStringAsFixed(1),
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.black,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          isFinished ? '全$episodes集' : '更新至$episodes集',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.grey,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class DetailPage extends StatefulWidget {
-  final int dramaId;
+  final String dramaId;
   final String dramaTitle;
-  const DetailPage({super.key, required this.dramaId, required this.dramaTitle});
+
+  const DetailPage({
+    super.key,
+    required this.dramaId,
+    required this.dramaTitle,
+  });
+
   @override
   State<DetailPage> createState() => _DetailPageState();
 }
@@ -262,6 +690,7 @@ class DetailPage extends StatefulWidget {
 class _DetailPageState extends State<DetailPage> {
   Map<String, dynamic>? _drama;
   bool _loading = true;
+  String? _errorMsg;
 
   @override
   void initState() {
@@ -270,83 +699,217 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _loadDetail() async {
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
     try {
       final response = await http
-          .get(Uri.parse('https://huangguoai.com/api/videos/${widget.dramaId}'), headers: {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15'})
+          .get(
+            Uri.parse('$_apiBase/api/videos/${widget.dramaId}'),
+            headers: _requestHeaders,
+          )
           .timeout(const Duration(seconds: 10));
+
+      if (!mounted) return;
+
       if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
-        if (data['status'] == 1 && data['data'] != null) {
-          final d = data['data'];
+        final decoded = json.decode(response.body);
+        if (decoded is Map<String, dynamic> &&
+            decoded['status'] == 1 &&
+            decoded['data'] is Map<String, dynamic>) {
+          final d = decoded['data'] as Map<String, dynamic>;
+          final rawTotal = _parseInt(d['episode_count']);
+          final totalEpisodes = rawTotal > 0 ? rawTotal : 0;
           setState(() {
             _drama = {
-              'id': d['id'],
-              'title': d['title'] ?? widget.dramaTitle,
-              'cover': _cleanCoverUrl(d['cover'] ?? ''),
-              'desc': d['description'] ?? '',
-              'score': (d['score'] ?? 0).toDouble(),
-              'totalEpisodes': d['episode_count'] ?? 0,
+              'id': (d['id'] ?? widget.dramaId).toString(),
+              'title': (d['title'] ?? widget.dramaTitle).toString(),
+              'cover': (d['cover'] ?? '').toString(),
+              'desc': (d['description'] ?? '').toString(),
+              'score': _parseDouble(d['score']),
+              'totalEpisodes': totalEpisodes,
               'isFinished': d['is_finished'] == true || d['is_finished'] == 1,
               'tags': (d['tags'] as List<dynamic>?) ?? [],
-              'episodes': List<int>.generate(d['episode_count'] ?? 0, (i) => i + 1),
-              // 剧集播放信息: 详情 API 没有 epPlaySrcs, 需要在剧集列表页再拉
+              'episodes': List<int>.generate(totalEpisodes, (i) => i + 1),
+              // 剧集播放信息: 详情 API 没有 epPlaySrcs, 需另行调用 /api/videos/{id}/play?ep=
               'epPlaySrcs': <String, String>{},
             };
             _loading = false;
           });
           return;
         }
+        setState(() {
+          _errorMsg = '数据格式异常';
+          _loading = false;
+        });
+      } else {
+        setState(() {
+          _errorMsg = 'HTTP ${response.statusCode}';
+          _loading = false;
+        });
       }
     } catch (e) {
-      print('Detail error: $e');
+      debugPrint('Detail error: $e');
+      if (!mounted) return;
+      setState(() {
+        _errorMsg = '$e';
+        _loading = false;
+      });
     }
-    setState(() => _loading = false);
-  }
-
-  String _cleanCoverUrl(String url) {
-    final idx = url.indexOf('?');
-    return idx > 0 ? url.substring(0, idx) : url;
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-      appBar: AppBar(title: Text(_drama?['title'] ?? widget.dramaTitle)),
+  Widget build(BuildContext context) {
+    final cover = (_drama?['cover'] ?? '').toString();
+    final tags = (_drama?['tags'] as List<dynamic>?) ?? [];
+    final episodes = (_drama?['episodes'] as List<int>?) ?? [];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text((_drama?['title'] ?? widget.dramaTitle).toString()),
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _drama == null
-              ? const Center(child: Text('加载失败'))
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _errorMsg == null ? '加载失败' : '加载失败: $_errorMsg',
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 12),
+                        ElevatedButton(
+                          onPressed: _loadDetail,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               : SingleChildScrollView(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Image.network(_drama!['cover'], height: 220, width: double.infinity, fit: BoxFit.cover, errorBuilder: (_, __, ___) => Container(height: 220, color: Colors.grey[800])),
-                    Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(_drama!['title'], style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 8),
-                      Row(children: [
-                        Text(_drama!['isFinished'] ? '已完结' : '连载中', style: const TextStyle(color: Colors.amber)),
-                        const SizedBox(width: 12),
-                        Text('共${_drama!['totalEpisodes']}集'),
-                        const SizedBox(width: 12),
-                        Text('${_drama!['score']}分'),
-                      ]),
-                      const SizedBox(height: 12),
-                      Wrap(spacing: 6, runSpacing: 6, children: (_drama!['tags'] as List).map((t) => Chip(label: Text(t.toString()), backgroundColor: Colors.amber.withOpacity(0.2))).toList()),
-                      const SizedBox(height: 12),
-                      Text(_drama!['desc'], style: const TextStyle(fontSize: 13, color: Colors.grey)),
-                      const SizedBox(height: 24),
-                      const Text('剧集列表', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 8),
-                      Wrap(spacing: 8, runSpacing: 8, children: _drama!['episodes'].map<Widget>((ep) => ElevatedButton(onPressed: () => _playEpisode(ep), child: Text('第$ep集'))).toList()),
-                    ])),
-                  ])));
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _DramaCoverImage(
+                        key: ValueKey('detail_$cover'),
+                        rawUrl: cover,
+                        height: 220,
+                        iconSize: 40,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _drama!['title'].toString(),
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Text(
+                                  _drama!['isFinished'] == true ? '已完结' : '连载中',
+                                  style: const TextStyle(color: Colors.amber),
+                                ),
+                                const SizedBox(width: 12),
+                                Text('共${_drama!['totalEpisodes']}集'),
+                                const SizedBox(width: 12),
+                                Text(
+                                  '${(_drama!['score'] as double).toStringAsFixed(1)}分',
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: tags
+                                  .map(
+                                    (t) => Chip(
+                                      label: Text(
+                                        t is Map
+                                            ? (t['name'] ?? t).toString()
+                                            : t.toString(),
+                                      ),
+                                      backgroundColor:
+                                          Colors.amber.withValues(alpha: 0.2),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _drama!['desc'].toString(),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: Colors.grey,
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                            const Text(
+                              '剧集列表',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: episodes
+                                  .map(
+                                    (ep) => ElevatedButton(
+                                      onPressed: () => _playEpisode(ep),
+                                      child: Text('第$ep集'),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+    );
+  }
 
   void _playEpisode(int ep) {
-    // TODO: 用 WebView 打开 /video/{id}/play/{ep}
-    showDialog(context: context, builder: (_) => AlertDialog(title: const Text('提示'), content: const Text('播放功能需在 WebView 中实现，当前版本暂不支持（原 APP 也是 H5 页面）'), actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('好'))]));
+    // TODO: 用 WebView 打开 /video/{id}/play/{ep}，或调用 /api/videos/{id}/play?ep={ep}
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('提示'),
+        content: const Text(
+          '播放功能需在 WebView 中实现，当前版本暂不支持（原 APP 也是 H5 页面）',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('好'),
+          ),
+        ],
+      ),
+    );
   }
 }
 
 class HistoryPage extends StatelessWidget {
   const HistoryPage({super.key});
+
   @override
-  Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: const Text('观看历史')), body: const Center(child: Text('暂无历史记录')));
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('观看历史')),
+        body: const Center(child: Text('暂无历史记录')),
+      );
 }
