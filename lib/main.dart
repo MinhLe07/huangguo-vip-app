@@ -276,7 +276,7 @@ class _HomePageState extends State<
     return null;
   }
 
-  Future<
+Future<
     void
   > _loadDramas({bool reset = false}) async {
     if (reset) {
@@ -294,18 +294,55 @@ class _HomePageState extends State<
         _errorMsg = null;
       });
       final ok = await _fetchPage(page: 1, gen: gen);
-      if (ok &&
-          _autoFetchAllPages &&
-          mounted &&
-          gen == _loadGeneration &&
-          _hasMore) {
+      if (!ok || !mounted || gen != _loadGeneration || !_hasMore) return;
+      if (_autoFetchAllPages) {
         _autoFetchRemaining(gen);
+        return;
+      }
+      if (_filterStatus != 'all') {
+        int extraTries = 0;
+        while (mounted &&
+            gen == _loadGeneration &&
+            _hasMore &&
+            _dramas.length < 12 &&
+            extraTries < 9) {
+          if (_loadingMore) break;
+          extraTries++;
+          await Future<
+            void
+          >.delayed(const Duration(milliseconds: 250));
+          if (!mounted || gen != _loadGeneration || !_hasMore || _loadingMore) {
+            break;
+          }
+          final nextOk = await _fetchPage(page: _currentPage, gen: gen);
+          if (!nextOk) break;
+        }
       }
       return;
     }
 
     if (_loading || _loadingMore || !_hasMore) return;
-    await _fetchPage(page: _currentPage, gen: _loadGeneration);
+    final gen = _loadGeneration;
+    final startCount = _dramas.length;
+    final ok = await _fetchPage(page: _currentPage, gen: gen);
+    if (!ok || _filterStatus == 'all') return;
+    int extraTries = 0;
+    while (mounted &&
+        gen == _loadGeneration &&
+        _hasMore &&
+        _dramas.length == startCount &&
+        extraTries < 4) {
+      if (_loadingMore) break;
+      extraTries++;
+      await Future<
+        void
+      >.delayed(const Duration(milliseconds: 250));
+      if (!mounted || gen != _loadGeneration || !_hasMore || _loadingMore) {
+        break;
+      }
+      final nextOk = await _fetchPage(page: _currentPage, gen: gen);
+      if (!nextOk) break;
+    }
   }
 
   Future<
@@ -339,8 +376,6 @@ class _HomePageState extends State<
       >{
         'page': page.toString(),
         'sort': _filterSort,
-        if (_filterStatus == 'finished') 'is_finished': '1',
-        if (_filterStatus == 'unfinished') 'is_finished': '0',
       };
       final uri =
           Uri.parse('$_apiBase/api/videos').replace(queryParameters: params);
@@ -377,14 +412,19 @@ class _HomePageState extends State<
               final idStr = (item['id'] ?? '').toString();
               if (idStr.isEmpty || _dramaIds.contains(idStr)) continue;
               _dramaIds.add(idStr);
+
+              final isFinished =
+                  item['is_finished'] == true || item['is_finished'] == 1;
+              if (_filterStatus == 'finished' && !isFinished) continue;
+              if (_filterStatus == 'unfinished' && isFinished) continue;
+
               _dramas.add({
                 'id': idStr,
                 'title': (item['title'] ?? '').toString(),
                 'cover': (item['cover'] ?? '').toString(),
                 'score': _parseDouble(item['score']),
                 'episodes': _parseInt(item['episode_count'], fallback: 1),
-                'isFinished':
-                    item['is_finished'] == true || item['is_finished'] == 1,
+                'isFinished': isFinished,
                 'tags': (item['tags'] as List<
                       dynamic
                     >?) ??
@@ -410,8 +450,13 @@ class _HomePageState extends State<
         return false;
       }
 
+      final bodyText = response.body.trim().replaceAll('\n', ' ');
+      final shortBody =
+          bodyText.length > 120 ? bodyText.substring(0, 120) : bodyText;
       setState(() {
-        _errorMsg = 'HTTP ${response.statusCode}';
+        _errorMsg = shortBody.isEmpty
+            ? 'HTTP ${response.statusCode}'
+            : 'HTTP ${response.statusCode}: $shortBody';
         _loading = false;
         _loadingMore = false;
       });
